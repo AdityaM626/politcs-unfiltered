@@ -1,0 +1,37 @@
+
+.env
+.env.*
+!.env.example
+output/
+public_media/
+*.db
+*.sqlite
+*.sqlite3
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store
+*.log
+*.bak
+
+# Backup files
+*.backup
+*.before-immediate
+*.buffer-backup
+*.pre-update
+output-backup*/
+*.zip
+
+# Editor settings
+.vscode/
+
+# Additional sensitive files
+*.pem
+*.key
+credentials.json
+token.json
+
+public-media/
+workflows/
+reconcile_drafts.py

@@ -1,0 +1,20 @@
+services:
+  politicsunfiltered-v2:
+    build: .
+    env_file: .env
+    ports:
+      - "127.0.0.1:8020:8020"
+    volumes:
+      - ./app:/app/app:ro
+      - ./output:/app/output
+      - ./public_media:/app/public_media
+    restart: unless-stopped
+
+  media:
+    image: python:3.12-alpine
+    command: [ "python", "-m", "http.server", "8022", "--directory", "/media" ]
+    ports:
+      - "127.0.0.1:8022:8022"
+    volumes:
+      - ./public_media:/media:ro
+    restart: unless-stopped
