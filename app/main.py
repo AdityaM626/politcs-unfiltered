@@ -25,10 +25,44 @@ def fetch_feed():
   log.error("PIB RSS fetch failed: %s", exc)
   raise HTTPException(502, "PIB feed unavailable; check Docker logs") from exc
 from bs4 import BeautifulSoup
-from fastapi import FastAPI,HTTPException,Header,Query,Form
-from fastapi.responses import HTMLResponse,FileResponse
+from fastapi import FastAPI,HTTPException,Header,Query,Form,Depends
+from contextlib import asynccontextmanager
+from threading import Event, Thread
+from pydantic import BaseModel, Field
+from fastapi.responses import HTMLResponse,FileResponse,Response
 from .renderer import render,ROOT
-app=FastAPI(title='PoliticsUnfiltered V2',version='2.0')
+from .reels import ReelReviews
+from .reel_buffer import ReelBuffer
+from .pipeline import Pipeline, StopWork, RetryWork
+from .delivery import Delivery
+from . import autopilot
+@asynccontextmanager
+async def lifespan(app):
+    stop = Event()
+
+    def work():
+        while not stop.is_set():
+            try:
+                if pipeline.automatic and pipeline.auto_enabled() and pipeline.claim_scan():
+                    try:
+                        run_automatic_discovery()
+                    except StopWork:
+                        log.warning("Automatic PIB discovery temporarily unavailable")
+                if pipeline.tick():
+                    continue
+            except sqlite3.Error:
+                log.warning("Newsroom job storage unavailable")
+            except StopWork:
+                log.info("Newsroom job was superseded")
+            stop.wait(2)
+
+    worker = Thread(target=work, name="newsroom-jobs", daemon=True)
+    worker.start()
+    yield
+    stop.set()
+
+
+app=FastAPI(title='PoliticsUnfiltered V2',version='2.0',lifespan=lifespan)
 DB=ROOT/'newsroom.db'; SECRET=os.getenv('APP_SECRET',''); ADMIN=os.getenv('ADMIN_KEY','')
 TZ=datetime.timezone(datetime.timedelta(hours=5,minutes=30))
 def now():return datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -44,28 +78,33 @@ def guard(key):
  if not ADMIN or not hmac.compare_digest(str(key or ''),ADMIN):raise HTTPException(401,'Invalid admin key')
 def signature(id,action):return hmac.new(SECRET.encode(),f'{id}:{action}'.encode(),hashlib.sha256).hexdigest()
 def public_url():return os.getenv('PUBLIC_BASE_URL','http://localhost:8020').rstrip('/')
-def email_review(p):
- address=os.getenv('GMAIL_ADDRESS','');pw=os.getenv('GMAIL_APP_PASSWORD','');dest=os.getenv('REVIEW_EMAIL','')
- if not all((dest,SECRET)) or SECRET.startswith('REPLACE_'):raise RuntimeError('Configure Gmail and APP_SECRET before sending approval email')
- base=public_url();id=p['id'];images=json.loads(p['images'])
- links='\n'.join(f'{base}/media/{id}/{i+1}' for i in range(len(images)))
- text=f'''PoliticsUnfiltered — APPROVAL REQUIRED\n\nHeadline: {p['headline']}\nFormat: {p['format']}\nImportance score: {p['score']} / 100\nUrgent: {bool(p['urgent'])}\n\nSUMMARY:\n{p['summary']}\n\nKEY POINTS:\n'''+ '\n'.join(json.loads(p['points']))+f'''\n\nCAPTION:\n{p['caption']}\n\nHASHTAGS:\n{p['hashtags']}\n\nSOURCE:\n{p['url']}\n\nIMAGE PREVIEWS:\n{links}\n\nAPPROVE (confirm to publish immediately):\n{base}/review/{id}/approve?sig={signature(id,'approve')}\n\nREJECT:\n{base}/review/{id}/reject?sig={signature(id,'reject')}\n\nIMPORTANT: Open and verify all images, captions, and original source before approving.\n'''
- m=EmailMessage();m['Subject']='[REVIEW] PoliticsUnfiltered: '+p['headline'][:80];m['From']=address;m['To']=dest;m.set_content(text)
- webhook_url = os.getenv('N8N_EMAIL_WEBHOOK_URL', '')
- webhook_key = os.getenv('N8N_EMAIL_WEBHOOK_KEY', '')
- if not webhook_url or not webhook_key:
-  raise RuntimeError('Configure n8n email webhook')
- response = requests.post(
-  webhook_url,
-  headers={'x-email-key': webhook_key},
-  json={
-   'to': dest,
-   'subject': str(m['Subject']),
-   'message': text
-  },
-  timeout=60
- )
- response.raise_for_status()
+def review_key(review):
+    return f"revision.{review['ref']}.{review['version']}"
+
+
+def review_message(review):
+    if not SECRET or SECRET.startswith("REPLACE_"):
+        raise StopWork("review_signing_missing")
+    payload=json.loads(review["snapshot"])
+    key=review_key(review)
+    previews="\n".join(
+        f"{public_url()}/review-media/{key}/{i}?sig={signature(key,'preview')}"
+        for i in range(1,len(payload["files"])+1)
+    )
+    subject="[REVIEW] PoliticsUnfiltered: "+payload["headline"][:80]
+    caption=payload["caption"]
+    tags=payload.get("hashtags","")
+    source=payload["url"]
+    message=(
+        f"{payload['headline']}\n\n{caption}\n{tags}\n\nSource\n{source}\n\n"
+        f"Exact previews\n{previews}\n\n"
+        f"Approve\n{public_url()}/review/{key}/approve?sig={signature(key,'approve')}\n\n"
+        f"Reject\n{public_url()}/review/{key}/reject?sig={signature(key,'reject')}\n\n"
+        "Open the review page and explicitly confirm your decision. An edit requires a new review.\n"
+    )
+    return subject,message
+
+
 def article_text(url):
  try:
   r=HTTP.get(url,timeout=(10,25));r.raise_for_status()
@@ -85,40 +124,100 @@ def gemini(headline,url,article):
  if not isinstance(data.get('points'),list) or len(data['points'])!=3:raise ValueError('Gemini returned incomplete key points')
  return data
 @app.get('/health')
-def health():return {'ok':True,'version':'2.0','buffer_mode':os.getenv('BUFFER_MODE','disabled')}
+def health():
+    enabled=pipeline.automatic and pipeline.auto_enabled() and Delivery.buffer_enabled()
+    return {"ok":True,"version":"2.0","buffer_mode":"automatic" if enabled else "disabled"}
 @app.post('/jobs/discover')
 def discover(x_admin_key:str|None=Header(None)):
- guard(x_admin_key);feed=fetch_feed()
- created=[];skipped=0;limit=int(os.getenv('MAX_NEW_DRAFTS_PER_RUN','5'))
- for entry in feed.entries:
-  if len(created)>=limit:break
-  url=entry.get('link','');headline=BeautifulSoup(entry.get('title',''),'html.parser').get_text(' ',strip=True)
-  if not url or not headline:continue
-  with conn() as c:
-   if c.execute('SELECT id FROM posts WHERE url=?',(url,)).fetchone():continue
-  article=article_text(url)
-  if len(article)<300:skipped+=1;continue
-  try:
-   data=gemini(headline,url,article)
-   score=max(0,min(100,int(data.get('score',0))))
-   if score<60:skipped+=1;continue
-   pid=uuid.uuid4().hex;fmt='carousel' if data.get('format')=='carousel' else 'single';points=[str(x)[:155] for x in data['points']]
-   title=str(data['headline'])[:120];summary=str(data['summary'])[:250]
-   tags=' '.join('#'+re.sub('[^A-Za-z0-9_]','',str(t).lstrip('#')) for t in data.get('hashtags',[])[:6]);caption=str(data['caption'])[:1000]
-   images=render(pid,title,summary,points,'PIB',fmt)
-   with conn() as c:
-    c.execute('INSERT INTO posts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(pid,url,title,summary,json.dumps(points),caption,tags,fmt,json.dumps(images),score,int(bool(data.get('urgent')) and score>=85),'pending_review',now(),None,None,None,None,None))
-    audit(c,pid,'draft_created')
-   created.append(pid)
-  except Exception as exc:
-   log.warning('Draft creation failed: %s; HTTP status=%s', type(exc).__name__, getattr(getattr(exc,'response',None),'status_code',None))
-   skipped+=1;continue
- sent=[];errors=[]
- for pid in created:
-  with conn() as c:p=c.execute('SELECT * FROM posts WHERE id=?',(pid,)).fetchone()
-  try:email_review(p);sent.append(pid)
-  except Exception as exc:errors.append({'id':pid,'error':str(exc)[:180]})
- return {'created':created,'review_emails_sent':sent,'email_errors':errors,'skipped':skipped}
+    guard(x_admin_key)
+    if pipeline.automatic:
+        try:
+            return {"queued":run_automatic_discovery()}
+        except StopWork as exc:
+            raise HTTPException(503,exc.code) from exc
+    limit=int(os.getenv("MAX_NEW_DRAFTS_PER_RUN","5"))
+    queued=[]
+    for entry in fetch_feed().entries:
+        if len(queued)>=limit:
+            break
+        url=entry.get("link","")
+        title=BeautifulSoup(entry.get("title",""),"html.parser").get_text(" ",strip=True)
+        if url and title:
+            ref=pipeline.discover(url,title)
+            if ref and ref not in queued:
+                queued.append(ref)
+    return {"queued":queued}
+
+
+def run_automatic_discovery():
+    queued=[]
+    for url,title in autopilot.candidates(pipeline.clock()):
+        ref=pipeline.admit_source(url,title)
+        if ref:
+            queued.append(ref)
+    return queued
+
+
+def prepare_verified_story(pid,data):
+    facts=autopilot.release_metadata(data["url"],pipeline.clock())
+    pipeline.set_evidence(pid,facts)
+    headline=facts["title"]
+    summary="Press Information Bureau release dated "+facts["release_date"]+"."
+    with conn() as db:
+        if db.execute("SELECT 1 FROM posts WHERE id=?",(pid,)).fetchone():
+            return True
+        if db.execute("SELECT 1 FROM posts WHERE url=?",(facts["source"],)).fetchone():
+            return False
+    images=render(pid,headline,summary,[],"PIB","single")
+    with conn() as db:
+        row=db.execute("""
+            INSERT INTO posts (id,url,headline,summary,points,caption,hashtags,format,images,urgent,status,created)
+            VALUES (?,?,?,?,'[]',?,'#PoliticsUnfiltered #PIB','single',?,0,'validating',?)
+            ON CONFLICT(url) DO NOTHING
+        """,(pid,facts["source"],headline,summary,autopilot.caption_for(facts),json.dumps(images),now()))
+        if row.rowcount:
+            audit(db,pid,"draft_created","Automatic PIB release template")
+        return bool(db.execute("SELECT 1 FROM posts WHERE id=?",(pid,)).fetchone())
+
+
+def prepare_story(pid,data):
+    if pipeline.automatic:
+        return prepare_verified_story(pid,data)
+    url,headline=data["url"],data["title"]
+    with conn() as db:
+        old=db.execute("SELECT id FROM posts WHERE url=?",(url,)).fetchone()
+        if old:
+            return old["id"]==pid
+    article=article_text(url)
+    if not article:
+        raise RetryWork("article_unavailable")
+    if len(article)<300:
+        return False
+    try:
+        result=gemini(headline,url,article)
+    except requests.RequestException as exc:
+        if getattr(exc.response,"status_code",None) in (401,403):
+            raise StopWork("gemini_authorization_required") from exc
+        raise RetryWork("gemini_unavailable") from exc
+    score=max(0,min(100,int(result.get("score",0))))
+    if score<60:
+        return False
+    fmt="carousel" if result.get("format")=="carousel" else "single"
+    points=[str(point)[:155] for point in result["points"]]
+    title,summary=str(result["headline"])[:120],str(result["summary"])[:250]
+    tags=" ".join("#"+re.sub("[^A-Za-z0-9_]","",str(tag).lstrip("#")) for tag in result.get("hashtags",[])[:6])
+    images=render(pid,title,summary,points,"PIB",fmt)
+    with conn() as db:
+        inserted=db.execute("""
+            INSERT INTO posts (id,url,headline,summary,points,caption,hashtags,format,images,score,urgent,status,created)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending_review',?) ON CONFLICT(url) DO NOTHING
+        """,(pid,url,title,summary,json.dumps(points),str(result["caption"])[:1000],tags,fmt,
+               json.dumps(images),score,int(bool(result.get("urgent")) and score>=85),now()))
+        if inserted.rowcount:
+            audit(db,pid,"draft_created")
+        return db.execute("SELECT id FROM posts WHERE url=?",(url,)).fetchone()["id"]==pid
+
+
 @app.get('/media/{id}/{number}')
 def media(id:str,number:int):
  with conn() as c:p=c.execute('SELECT images FROM posts WHERE id=?',(id,)).fetchone()
@@ -126,102 +225,223 @@ def media(id:str,number:int):
  images=json.loads(p['images'])
  if number<1 or number>len(images):raise HTTPException(404)
  return FileResponse(ROOT/images[number-1],media_type='image/png')
+def verify_review_key(key, action, sig):
+    if not SECRET or not hmac.compare_digest(sig,signature(key,action)):
+        raise HTTPException(403,"Invalid review link")
+
+
+def load_revision(key):
+    if pipeline.automatic:
+        raise HTTPException(410,"Approval links have been retired")
+    match=re.fullmatch(r"revision\.([A-Za-z0-9_-]{1,112})\.([1-9][0-9]{0,17})",key)
+    if not match:
+        raise HTTPException(410,"This review link was retired. Request a fresh review.")
+    try:
+        return pipeline.review(match[1],int(match[2]))
+    except StopWork as exc:
+        raise HTTPException(409,"This draft changed. Request a fresh review.") from exc
+
+
+def review_html(key,action,sig,review):
+    if review["state"]!="awaiting_review":
+        return HTMLResponse("<h2>Already processed or awaiting validation</h2>",headers={"Cache-Control":"no-store"})
+    payload=json.loads(review["snapshot"])
+    media=[]
+    for index in range(1,len(payload["files"])+1):
+        link=html.escape(f"/review-media/{key}/{index}?sig={signature(key,'preview')}",quote=True)
+        media.append(f'<video controls width="320" src="{link}"></video>' if review["kind"]=="reel"
+                     else f'<img width="320" src="{link}" alt="Reviewed image {index}">')
+    href=html.escape(payload["url"],quote=True)
+    if urlsplit(payload["url"]).scheme not in ("https","http"):
+        href="#"
+    return HTMLResponse(
+        f'<h2>{html.escape(payload["headline"])}</h2>{"".join(media)}'
+        f'<p style="white-space:pre-wrap">{html.escape(payload["caption"])}\n'
+        f'{html.escape(payload.get("hashtags",""))}</p>'
+        f'<p><a rel="noreferrer" href="{href}">Original source</a></p>'
+        f'<form method="POST" action="/review/{key}/{action}?sig={sig}">'
+        f'<button>Confirm {action}</button></form>',
+        headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"},
+    )
+
+
 @app.get('/review/{id}/{action}',response_class=HTMLResponse)
-def review_confirm(id:str,action:str,sig:str=Query(...)):
- if action not in ('approve','reject') or not SECRET or not hmac.compare_digest(sig,signature(id,action)):raise HTTPException(403)
- with conn() as c:p=c.execute('SELECT headline,status FROM posts WHERE id=?',(id,)).fetchone()
- if not p:raise HTTPException(404)
- if p['status']!='pending_review' and not (action=='approve' and p['status']=='approved'):return '<h2>Already processed; no changes made.</h2>'
- return f'''<html><body style="font-family:sans-serif;max-width:640px;margin:70px auto"><h2>PoliticsUnfiltered — Confirm {html.escape(action)}</h2><p>{html.escape(p['headline'])}</p><p>Review the images, caption and original source in the email before confirming.</p><form method="POST" action="/review/{id}/{action}?sig={sig}"><button type="submit" style="padding:16px">{"Confirm and Publish Now" if action=="approve" else "Confirm Reject"}</button></form></body></html>'''
+def review_confirm(id:str, action:str, sig:str=Query(...)):
+    if action not in ("approve","reject"):
+        raise HTTPException(403)
+    verify_review_key(id,action,sig)
+    return review_html(id,action,sig,load_revision(id))
+
+
 @app.post('/review/{id}/{action}',response_class=HTMLResponse)
-def review_commit(id:str,action:str,sig:str=Query(...)):
- if action not in ('approve','reject') or not SECRET or not hmac.compare_digest(sig,signature(id,action)):raise HTTPException(403)
- with conn() as c:
-  p=c.execute('SELECT * FROM posts WHERE id=?',(id,)).fetchone()
-  if not p:raise HTTPException(404)
-  if p['status']!='pending_review' and not (action=='approve' and p['status']=='approved'):return '<h2>Already processed; no changes made.</h2>'
-  state='approved' if action=='approve' else 'rejected'
-  if action=='approve' and os.getenv('BUFFER_MODE','disabled')!='now':
-   return '<h2>Publishing disabled</h2><p>Set BUFFER_MODE=now and try again.</p>'
-  if p['status']=='pending_review':
-   changed=c.execute('UPDATE posts SET status=?, approved=? WHERE id=? AND status=?',(state,now() if action=='approve' else None,id,'pending_review'))
-   if changed.rowcount!=1:return '<h2>Already processed; no changes made.</h2>'
-   audit(c,id,state)
- if action=='reject':return '<h2>Rejected</h2><p>Will not publish.</p>'
- result=publish_selected('urgent' if p['urgent'] else 'regular',id)
- status=result.get('status','unknown')
- detail=html.escape(json.dumps(result,indent=2))
- retry='<p>Media or configuration blocked submission. Fix the issue and reopen your approval link.</p>' if status=='blocked' else '<p>Check Buffer for final delivery. Do not retry uncertain or failed submissions without checking Buffer first.</p>'
- return f'<html><body><h2>PoliticsUnfiltered: {html.escape(status)}</h2><p>{html.escape(p["headline"])}</p><pre>{detail}</pre>{retry}</body></html>'
+def review_commit(id:str, action:str, sig:str=Query(...)):
+    if action not in ("approve","reject"):
+        raise HTTPException(403)
+    verify_review_key(id,action,sig)
+    review=load_revision(id)
+    try:
+        result=pipeline.decide(review["ref"],review["version"],action)
+    except StopWork as exc:
+        raise HTTPException(409,"Review is stale or unavailable. Request a fresh review.") from exc
+    return HTMLResponse(f"<h2>{html.escape(result.replace('_',' ').capitalize())}</h2>",
+                        headers={"Cache-Control":"no-store","Referrer-Policy":"no-referrer"})
+
+
+def frozen_media(review,index):
+    try:
+        files=pipeline.snapshot_paths(review)
+    except StopWork as exc:
+        raise HTTPException(404,"Review media unavailable") from exc
+    if not 1<=index<=len(files):
+        raise HTTPException(404)
+    return FileResponse(files[index-1],media_type="image/png" if review["kind"]=="image" else "video/mp4",
+                        headers={"Cache-Control":"no-store"})
+
+
+@app.get('/review-media/{id}/{index}')
+def review_media(id:str,index:int,sig:str=Query(...)):
+    verify_review_key(id,"preview",sig)
+    return frozen_media(load_revision(id),index)
+
 @app.get('/admin/posts')
 def posts(x_admin_key:str|None=Header(None),limit:int=50):
  guard(x_admin_key)
  with conn() as c:return [dict(x) for x in c.execute('SELECT * FROM posts ORDER BY created DESC LIMIT ?', (min(limit,200),)).fetchall()]
-def buffer_create(channel,text,media_urls,mode,platform):
- token=os.getenv('BUFFER_ACCESS_TOKEN','');
- if not token or not channel:raise RuntimeError('Buffer token/channel ID not configured')
- # Buffer GraphQL CreatePostInput may vary by account/API version; errors are surfaced and never silently treated as success.
- query='mutation CreatePost($input: CreatePostInput!) { createPost(input: $input) { ... on PostActionSuccess { post { id text } } ... on MutationError { message } } }'
- media=[{'image':{'url':u}} for u in media_urls]
- inp={'channelId':channel,'text':text,'assets':media,'schedulingType':'automatic','mode':'addToQueue' if mode=='queue' else 'shareNow'}
- inp['needsApproval']=False
- inp['metadata']={'instagram':{'type':'carousel' if len(media_urls)>1 else 'post','shouldShareToFeed':True}} if platform=='instagram' else {'facebook':{'type':'post'}}
- r=requests.post('https://api.buffer.com',headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'},json={'query':query,'variables':{'input':inp}},timeout=45)
- r.raise_for_status();j=r.json();result=(j.get('data') or {}).get('createPost') or {}
- if j.get('errors') or not (result.get('post') or {}).get('id'):raise RuntimeError(json.dumps(j)[:1000])
- return result['post']['id']
 @app.post('/jobs/publish')
 def publish(x_admin_key:str|None=Header(None),slot:str='regular'):
- guard(x_admin_key)
- return publish_selected(slot)
-def publish_selected(slot,post_id=None):
- if slot not in ('regular','urgent'):raise HTTPException(422,'slot must be regular or urgent')
- if os.getenv('BUFFER_MODE','disabled') not in ('queue','now'):return {'status':'disabled','reason':'Set BUFFER_MODE after testing'}
- if post_id is not None and os.getenv('BUFFER_MODE','disabled')!='now':return {'status':'blocked','reason':'Immediate publishing requires BUFFER_MODE=now'}
- if not os.getenv('PUBLIC_MEDIA_BASE_URL','').startswith('https://'):return {'status':'blocked','reason':'PUBLIC_MEDIA_BASE_URL must be public HTTPS'}
- with conn() as c:
-  if post_id is not None:
-   p=c.execute('SELECT * FROM posts WHERE id=? AND status=? AND fb_id IS NULL AND ig_id IS NULL AND urgent=?',(post_id,'approved',1 if slot=='urgent' else 0)).fetchone()
-  else:
-   p=c.execute('SELECT * FROM posts WHERE status=? AND fb_id IS NULL AND ig_id IS NULL AND urgent=? ORDER BY score DESC,created ASC LIMIT 1',('approved',1 if slot=='urgent' else 0)).fetchone()
-  if not p:return {'status':'empty','slot':slot}
-  claimed=c.execute('UPDATE posts SET status=? WHERE id=? AND status=?',('publishing',p['id'],'approved'))
-  if claimed.rowcount!=1:return {'status':'already_claimed','slot':slot}
-  audit(c,p['id'],'publishing_started',slot)
- try:
-  images=json.loads(p['images']);media_base=os.getenv('PUBLIC_MEDIA_BASE_URL','').rstrip('/');urls=[f'{media_base}/{p["id"]}-{i+1}.png' for i in range(len(images))]
-  if not images:raise ValueError('No images')
-  import shutil
-  public=Path('/app/public_media');public.mkdir(exist_ok=True)
-  for i,name in enumerate(images):
-   expected=f'{p["id"]}-{i+1}.png'
-   if name!=expected:raise ValueError('Unexpected image filename')
-   tmp=public/(expected+'.tmp');shutil.copyfile(ROOT/name,tmp);tmp.replace(public/expected)
-  for url in urls:
-   check=requests.get(url,timeout=20);check.raise_for_status()
-   if not check.headers.get('Content-Type','').startswith('image/png') or not check.content.startswith(b'\x89PNG\r\n\x1a\n'):raise ValueError('Public PNG unavailable')
- except Exception as exc:
-  with conn() as c:
-   c.execute('UPDATE posts SET status=?,error=? WHERE id=?',('approved',str(exc)[:500],p['id']));audit(c,p['id'],'media_preflight_failed')
-  return {'status':'blocked','reason':'Media preflight failed; no Buffer submission attempted'}
- caption=p['caption']+'\n\n'+p['hashtags']+'\nSource: '+p['url']
- results={};errors={}
- for service,env in [('facebook','BUFFER_FACEBOOK_CHANNEL_ID'),('instagram','BUFFER_INSTAGRAM_CHANNEL_ID')]:
-  try:
-   with conn() as c:audit(c,p['id'],'buffer_attempt',service)
-   results[service]=buffer_create(os.getenv(env,''),caption,urls,('now' if post_id is not None else os.getenv('BUFFER_MODE','queue')),service)
-   column='fb_id' if service=='facebook' else 'ig_id'
-   with conn() as c:
-    c.execute(f'UPDATE posts SET {column}=? WHERE id=?',(results[service],p['id']));audit(c,p['id'],'buffer_accepted',service)
+    guard(x_admin_key)
+    return {"status":"disabled","reason":"Each validated revision requires explicit human approval"}
 
-  except Exception as exc:errors[service]=str(exc)[:700]
- with conn() as c:
-  status='submitted_to_buffer' if len(results)==2 else ('partial_failure' if results else 'failed')
-  c.execute('UPDATE posts SET status=?,fb_id=?,ig_id=?,error=?,slot=? WHERE id=?',(status,results.get('facebook'),results.get('instagram'),json.dumps(errors),slot,p['id']));audit(c,p['id'],status,json.dumps({'results':results,'errors':errors}))
- return {'post_id':p['id'],'status':status,'buffer_post_ids':results,'errors':errors,'note':'Buffer accepted submission; final platform delivery must be checked in Buffer.'}
+
 @app.post('/admin/retry-review/{id}')
 def retry_review(id:str,x_admin_key:str|None=Header(None)):
- guard(x_admin_key)
- with conn() as c:p=c.execute('SELECT * FROM posts WHERE id=? AND status=?',(id,'pending_review')).fetchone()
- if not p:raise HTTPException(404,'Only pending drafts can be re-emailed')
- email_review(p);return {'sent':True,'id':id}
+    guard(x_admin_key)
+    if pipeline.automatic:
+        raise HTTPException(410,"Routine email reviews have been retired")
+    try:
+        version=pipeline.enroll("image",id)
+    except StopWork as exc:
+        raise HTTPException(409,exc.code) from exc
+    return {"id":id,"revision":version,"status":"staged"}
+
+
+def authorize_reel_review(x_admin_key: str | None = Header(None)):
+    guard(x_admin_key)
+
+
+def require_review_signing():
+    if not SECRET or SECRET.startswith('REPLACE_'):
+        raise HTTPException(503, 'Configure APP_SECRET for reel review')
+
+
+def enroll_reel(task_id,clip_number):
+    try:
+        if pipeline.automatic:
+            draft=reel_reviews.get(task_id,clip_number)
+            ref=pipeline.admit_reel(task_id,clip_number,draft["source_url"])
+            if ref and pipeline.managed("reel",task_id,clip_number):
+                pipeline.enroll("reel",task_id,clip_number)
+            return
+        pipeline.enroll("reel",task_id,clip_number)
+    except StopWork as exc:
+        raise HTTPException(409,exc.code) from exc
+
+
+def authorize_legacy_reel_buffer(task_id: str,clip_number: int,x_admin_key: str | None = Header(None)):
+    guard(x_admin_key)
+    if pipeline.automatic or pipeline.managed("reel",task_id,clip_number):
+        raise HTTPException(409,"Use the revision review workflow for this reel")
+
+
+def export_reel_email(task_id,clip_number):
+    if pipeline.automatic:
+        raise HTTPException(410,"Routine email reviews have been retired")
+    enroll_reel(task_id,clip_number)
+    review=pipeline.review(pipeline.ref_for("reel",task_id,clip_number))
+    if review["state"]!="awaiting_review":
+        raise HTTPException(409,"Media validation must pass before review")
+    message=EmailMessage()
+    subject,text=review_message(review)
+    message["Subject"]=subject
+    message.set_content(text)
+    return Response(message.as_bytes(),media_type="message/rfc822",headers={"Cache-Control":"no-store"})
+
+
+pipeline = Pipeline(conn,ROOT,now,Delivery(review_message),prepare_story,automatic=True)
+reel_reviews = ReelReviews(conn,ROOT,now,signature,public_url)
+app.include_router(reel_reviews.admin_router(
+    authorize_reel_review,require_review_signing,enroll_reel=enroll_reel,managed_email=export_reel_email))
+app.include_router(ReelBuffer(conn,reel_reviews.media).router(authorize_legacy_reel_buffer))
+
+
+@app.get('/admin/status',dependencies=[Depends(authorize_reel_review)])
+def status_view():
+    return pipeline.summary()
+
+
+@app.post('/admin/review-revisions/{kind}/{id}/{clip_number}',dependencies=[Depends(authorize_reel_review)])
+def stage_review(kind:str,id:str,clip_number:int,revoke:bool=False):
+    if kind not in ("image","reel") or not 1<=clip_number<=3 or (kind=="image" and clip_number!=1):
+        raise HTTPException(422,"Invalid draft type or clip number")
+    try:
+        version=pipeline.enroll(kind,id,clip_number,revoke=revoke)
+    except StopWork as exc:
+        raise HTTPException(409,exc.code) from exc
+    return {"ref":pipeline.ref_for(kind,id,clip_number),"version":version,"status":"staged"}
+
+
+@app.get('/admin/review-revisions/{ref}/{index}',dependencies=[Depends(authorize_reel_review)])
+def admin_snapshot(ref:str,index:int):
+    try:
+        review=pipeline.review(ref)
+    except StopWork as exc:
+        raise HTTPException(404) from exc
+    return frozen_media(review,index)
+
+
+@app.post('/admin/recovery/{code}',dependencies=[Depends(authorize_reel_review)])
+def resume_pipeline(code:str):
+    restarted=pipeline.resume(code)
+    if not restarted:
+        raise HTTPException(409,"No safe retry is available for this outcome")
+    return {"resumed":restarted}
+
+
+class ImageCaptionEdit(BaseModel):
+    caption: str = Field(max_length=2200)
+    hashtags: str | None = Field(default=None,max_length=500)
+
+
+@app.patch('/admin/image-caption/{id}',dependencies=[Depends(authorize_reel_review)])
+def edit_image_caption(id:str,payload:ImageCaptionEdit):
+    with pipeline.transaction() as db:
+        row=pipeline.draft(db,"image",id,1)
+        if not row:
+            raise HTTPException(404,"Draft not found")
+        if row["fb_id"] or row["ig_id"] or db.execute("""
+            SELECT 1 FROM pipeline_jobs WHERE ref=? AND
+                ((stage='submit' AND (phase='mutating' OR state='running')) OR stage IN ('verify','reconcile'))
+        """,(id,)).fetchone():
+            raise HTTPException(409,"Resolve current delivery before editing")
+        tags=row["hashtags"] if payload.hashtags is None else payload.hashtags
+        db.execute("UPDATE posts SET caption=?,hashtags=? WHERE id=?",(payload.caption,tags,id))
+    try:
+        version=pipeline.enroll("image",id)
+    except StopWork as exc:
+        raise HTTPException(409,exc.code) from exc
+    return {"id":id,"version":version}
+
+
+@app.post('/admin/automation/pause',dependencies=[Depends(authorize_reel_review)])
+def pause_automatic_delivery():
+    pipeline.set_auto_enabled(False)
+    return {"automatic_enabled":False}
+
+
+@app.post('/admin/automation/enable',dependencies=[Depends(authorize_reel_review)])
+def enable_automatic_delivery():
+    try:
+        pipeline.enable_after_preflight()
+    except StopWork as exc:
+        raise HTTPException(409,exc.code) from exc
+    return {"automatic_enabled":True}

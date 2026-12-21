@@ -2,6 +2,9 @@ services:
   politicsunfiltered-v2:
     build: .
     env_file: .env
+    environment:
+      PU_REVIEW_EMAIL_ENABLED: ${PU_REVIEW_EMAIL_ENABLED:-false}
+      PU_BUFFER_DELIVERY_ENABLED: ${PU_BUFFER_DELIVERY_ENABLED:-false}
     ports:
       - "127.0.0.1:8020:8020"
     volumes:

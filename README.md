@@ -1,51 +1,68 @@
-# PoliticsUnfiltered V2 — Complete replacement starter
+# PoliticsUnfiltered V2
 
-**This is a newly built replacement package, not a modification of your existing n8n workflow.** It has been syntax-checked locally. Live Gmail, Gemini, PIB, and Buffer integrations **have not** been end-to-end tested against your accounts. Do not activate unattended publishing until the test checklist is completed.
+The newsroom discovers and renders image posts. The existing reels worker cuts local video and supplies draft clips. Both paths use the same durable revision review and delivery queue.
 
-## Included
-- Three independent n8n schedule workflows (PIB discovery every 30 minutes; regular publishing 09:00, 14:00, 20:00 IST; urgent publishing checks every 10 minutes).
-- Persistent SQLite database (volume-mounted `output/newsroom.db`) and an audit log.
-- Gemini editorial scoring, article-grounded summaries, headlines, caption and 4–6 relevant hashtags. Score >=60 drafts; urgent requires score >=85 **and** Gemini urgent=true. Scores are editorial heuristics, not verified facts.
-- Professional 1080x1350 text-only graphic and four-slide carousel renderer.
-- Gmail SMTP sends the full draft, preview links, source URL and separate approve/reject links. **Clicking the link alone does not approve**; confirmation requires a second POST button. No approval = no Buffer submission.
-- Buffer GraphQL submission after approval, with separate Facebook/Instagram results and no automatic retries of partially submitted posts (avoids duplicates).
+## Automatic publishing and recovery
 
-## Mac setup
-1. Extract ZIP and open `PoliticsUnfiltered-V2` in VS Code.
-2. Copy `.env.example` to `.env`.
-3. Set `APP_SECRET` and `ADMIN_KEY` to **two different, long random values**. In Terminal: `openssl rand -hex 32` twice.
-4. Set `GEMINI_API_KEY`, `GMAIL_ADDRESS`, `REVIEW_EMAIL`, and `GMAIL_APP_PASSWORD` (a Google App Password requires a supported Google account with 2-Step Verification; don't use your normal Gmail password).
-5. Set `BUFFER_ACCESS_TOKEN`, `BUFFER_FACEBOOK_CHANNEL_ID`, and `BUFFER_INSTAGRAM_CHANNEL_ID`. Keep `BUFFER_MODE=disabled` during initial testing.
-6. From this folder run `docker compose up --build -d` (do **not** run `down -v` on your old stack).
-7. Open `http://localhost:8020/health`. It should return `ok:true`.
-8. Test discovery: `curl -X POST http://localhost:8020/jobs/discover -H 'X-Admin-Key: YOUR_ADMIN_KEY'`.
-9. Check Gmail for a draft. Click preview URLs, review original PIB source, and test reject/approve confirmation. See records: `curl http://localhost:8020/admin/posts -H 'X-Admin-Key: YOUR_ADMIN_KEY'`.
-10. Import the three JSON files from `workflows/` in n8n. In **each** HTTP Request node replace `REPLACE_WITH_ADMIN_KEY` with the same `ADMIN_KEY` from `.env`. Better: use n8n Header Auth credential instead of literal node fields. **Do not activate workflows yet**.
-11. Configure a secure public HTTPS hostname for this service and set `PUBLIC_BASE_URL` to it. This requires a reverse proxy/tunnel or hosting. Do not expose the admin key. Approval URLs use signed links, but their possession permits approval; keep emails private.
-12. Test Buffer **manually on a nonproduction test channel** with a single-image draft. Buffer's GraphQL mutation fields, asset format and multi-image/carousel support may change by account/API version; update the integration if the API returns validation errors. Verify that images are accessible publicly before testing.
-13. Set `BUFFER_MODE=queue` (Buffer scheduling) or `BUFFER_MODE=now` (submit immediately at the n8n slot), restart `docker compose up -d`, and activate the workflows after confirming credentials, API compatibility and public image delivery.
+- The automatic lane accepts new candidates only. Existing drafts, deliveries and audit records remain available. Legacy approval URLs return HTTP 410. Gmail is outside the automatic workflow.
+- PIB discovery runs every 15 minutes while automation is enabled. New items use a verified English PIB release and a source-bound caption template. Failed validation records a hold. YouTube listings are discovery leads.
+- Reels must match a video in the local YouTube discovery index from the registered channel ID for `@Babakikharikhoti` or `@ganeshtorsekar2131`. Creator credit must include the matching handle. Automatic reel submission starts paused while the PIB image schedule continues. Verify the first reel on both platforms before enabling the reel gate.
+- A new reel needs a private `output/footage-rights/<MP4 SHA-256>.json` record and a supporting TXT or PDF in that directory. The record includes `sha256`, `basis` (`original`, `written_permission`, or `licensed`), `holder`, `documentation`, `documentation_sha256`, `platforms` (`facebook` and `instagram`), `original_url`, and `reporting_url` when the original URL is separate from the PIB source. Supply `credit` when the license requires credit and `expires_on` for time-limited rights. The caption must match the verified PIB template and the recorded credit.
+- Facebook and Instagram share a cap of three content items per India calendar day. A cross-post counts once that day, and each platform delivery is tracked independently. The delivery window is 09:00–21:00 IST, with no urgent override. Excess work waits for the next window and is checked again for freshness.
+- Keep the existing `output` and `public_media` mounts. Restart only the newsroom with `docker compose up -d --no-deps politicsunfiltered-v2`. Check authenticated `GET /admin/status`. To pause new dispatches, use authenticated `POST /admin/automation/pause`. An already-started request may finish. For an additional startup safeguard keep `PU_BUFFER_DELIVERY_ENABLED=false`.
+- For controlled activation, stage new PIB releases with authenticated `POST /jobs/discover`. Enable the Buffer delivery switch and call authenticated `POST /admin/automation/enable`. It checks the PIB feed, revalidates a new image and reel, verifies both configured destinations, and completes Buffer's file-upload preflight for both files before enabling the persistent gate. The automation starts paused on a fresh database.
+- After an uncertain Buffer create, the worker reconciles using channel, caption, and uploaded asset IDs. If the result remains uncertain, inspect Buffer and use authenticated `POST /admin/recovery/<code>` for eligible read-only checks or requests known to have failed before creation. A missing match never leads to an automatic repeat create.
 
-## Important operational details
-- **Approval is mandatory for every post**. The publishing jobs only select `status=approved` posts. An approved post waits for its next eligible slot; urgent drafts use the separate urgent queue.
-- The 3 regular slots are *up to three posts per day*, not a guarantee. If you have no approved drafts, the slot stays empty. Approve drafts in advance. The urgent workflow checks every 10 minutes; it is not immediate at the instant of approval.
-- Buffer queue mode **adds posts to Buffer's queue**, and Buffer determines final release time. To aim for exactly 9 AM, 2 PM and 8 PM from n8n, use `BUFFER_MODE=now` after successful tests. Actual delivery can be delayed by providers.
-- Buffer accepts an API request before Instagram/Facebook actually publish it. `submitted_to_buffer` is **not** a verified published status. Check Buffer's delivery history. This starter does not yet automatically reconcile provider delivery receipts or collect analytics.
-- Partial submission is deliberately **not automatically retried**; inspect Buffer first, then repair safely to avoid double posts.
-- No external source can guarantee virality. The model generates relevant hashtags, not viral promises. Do not publish unverifiable government claims as established facts.
-- PIB's feed URL may change; adjust `PIB_RSS_URL` if it stops working. Gemini errors/quotas cause articles to be skipped in that run; retry in later discovery runs.
-- Image layouts are text-only; longer source headlines and complex Unicode scripts may need typography adjustments. Current renderer uses DejaVu fonts and English captions.
-- For a production deployment, put the service behind HTTPS, restrict `/jobs/*` and `/admin/*` at the proxy, rotate secrets periodically, and use managed PostgreSQL if multiple workers or high concurrency are needed.
-- Use only content and images you have the rights to publish. These graphics contain original text and no downloaded photos.
+Run the network-isolated tests with `python -m unittest discover -s tests -v` in an environment with the project dependencies and FFmpeg.
 
-## API
-- `GET /health`
-- `POST /jobs/discover` (X-Admin-Key)
-- `POST /jobs/publish?slot=regular|urgent` (X-Admin-Key)
-- `GET /admin/posts` (X-Admin-Key)
-- `POST /admin/retry-review/{id}` (X-Admin-Key)
-- `GET /media/{id}/{number}` (public PNG)
-- `GET /review/{id}/approve|reject?sig=...` (confirmation page)
-- `POST /review/{id}/approve|reject?sig=...` (actual state change)
+## YouTube reel review from a local file
 
-## Existing work
-Keep your current `PoliticsUnfiltered - PIB News + Image Review (Phase 1)` and `ai-reels-starter` untouched. This package uses a **different port (8020)** and Docker Compose project name. You can switch back at any time.
+The reel add-on uses `process_video` in the sibling `ai-reels-starter/backend/worker/tasks.py` project. It uses the existing reels API, Celery worker, and Redis. Manual cuts and selected Gemini suggestions use the same FFmpeg renderer.
+
+Set `REELS_API_URL` in the newsroom environment to the reels API address reachable from the newsroom container (typically `http://host.docker.internal:8000` on Docker Desktop). Set `REELS_API_KEY` to the reels service's `API_KEY`. Apply the settings to the newsroom service before using the routes.
+
+1. Upload the local file to the existing worker API. For manual mode, include both timestamps in seconds relative to the local file. The clip must be 15–60 seconds long and end within the file.
+
+   ```sh
+   curl --fail-with-body http://localhost:8000/videos \
+     -H "X-API-Key: $REELS_API_KEY" \
+     -F "file=@/path/to/local-video.mp4" -F "start=4" -F "end=20"
+   ```
+
+2. Poll `GET http://localhost:8000/jobs/<task_id>` with the same header until the job reports `SUCCESS`. Import the first clip in the returned manifest with the original YouTube URL for attribution.
+
+   ```sh
+   curl --fail-with-body http://localhost:8020/admin/reels \
+     -H "X-Admin-Key: $ADMIN_KEY" -H 'Content-Type: application/json' \
+     --data '{"task_id":"TASK_ID","source_url":"https://www.youtube.com/watch?v=VIDEO_ID","clip_number":1}'
+   ```
+
+3. Use the admin header with `GET /admin/reels/<task_id>/1` to check the draft and `GET /admin/reels/<task_id>/1/preview` to retrieve the MP4. Retain the worker output for import and recovery. Importing the same task and clip again returns the existing newsroom record. A new reel enters automatic eligibility checks after import.
+
+### Suggest clips with Gemini
+
+Run the CLI with Python 3.11 or later, the project's Python dependencies, and `ffprobe` on your path. Supply the newsroom's existing `GEMINI_API_KEY` and `GEMINI_MODEL` in the CLI environment. Suggestions send the local video to Gemini. The CLI prints numbered suggestions with timestamps, titles, and reasons, and filters out cuts that exceed the local file duration or fall outside the 15–60 second window.
+
+```sh
+python -m app.reel_cli suggest /path/to/local-video.mp4 --output suggestions.json
+```
+
+After reviewing the list, set `REELS_API_URL` to the worker API address reachable from the CLI (for example, `http://localhost:8000`) and `REELS_API_KEY` to the worker API key. Queue one displayed suggestion by number. The CLI verifies the file hash and rechecks timing before sending the cut to the worker.
+
+```sh
+python -m app.reel_cli queue /path/to/local-video.mp4 --suggestions suggestions.json --pick 1
+```
+
+To cut manually, use `queue /path/to/local-video.mp4 --start 4 --end 20`. Both forms of `queue` work without AI credentials. After the worker finishes, use the same import and preview endpoints above with the original YouTube URL.
+
+### Update a new reel
+
+Use `PATCH /admin/reels/<task_id>/<clip_number>` with `{"caption":"New caption"}` to revise the caption or `{"clip":{"task_id":"REPLACEMENT_TASK_ID","clip_number":1}}` to select a replacement. A new caption or file must pass eligibility checks again. A replacement file requires rights evidence for its own hash. Gmail review endpoints and the legacy direct reel adapter are disabled in the automatic lane.
+
+### YouTube discovery
+
+Run `python -m app.youtube_discovery` to list newly discovered links for `@Babakikharikhoti` and `@ganeshtorsekar2131`. It uses the registered channel IDs, reads YouTube metadata only, and records each video ID once in `output/youtube-discovery.db`. On the first run, the current listings are new to the database. The command flags every result as unverified for reuse.
+
+For a livestream, wait for the broadcast to end. Use its completed replay or a creator-supplied recording. Skip the reel when neither is available.
+
+For a reel made from original visuals, the admin import can set `"source_kind":"original"` and supply its reporting source as `source_url`. Keep the original local file and credit the creator in the review. The default import continues to use YouTube attribution.
